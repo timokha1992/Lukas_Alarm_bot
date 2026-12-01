@@ -622,26 +622,19 @@ state = {
 
 state_lock = threading.Lock()
 
-# Отдельный лок для recovery-доставки в /external-recovered.
-# Гарантирует, что параллельные вызовы этого endpoint (например,
-# повтор со стороны Cloudflare Watchdog после 502, или фоновые
-# догоняющие попытки) не запускают несколько одновременных
-# попыток отправки одного и того же UP-сообщения. Не связан с
-# state_lock и не используется больше нигде в боте.
-#
-# ВАЖНО (исправление зависания "already in progress"):
-# ответственность за release() этого лока может передаваться
-# из обработчика /external-recovered в фоновый поток
-# _external_recovery_background_retry(). Раньше эта передача не
-# была защищена try/finally: если между захватом лока и стартом
-# фонового потока происходило любое непредвиденное исключение,
-# лок оставался заблокированным НАВСЕГДА (освобождать его после
-# этого было уже некому), и все последующие вызовы
-# /external-recovered бесконечно получали 503 "recovery send
-# already in progress". Теперь вся секция обёрнута в
-# try/except/finally с явным флагом handed_off — см.
-# external_recovered().
+# Короткий лок: защищает только _external_recovery_sender (кто сейчас
+# отправляет recovery). Во время сетевых вызовов не удерживается.
 external_recovery_lock = threading.Lock()
+
+# 01.12.2026 (v3): отправку recovery делает отдельный фоновый поток,
+# поток gunicorn в Telegram не ходит. Лог Render 01.12 (после v2): отправка
+# sendMessage зависала больше 60 с, перехват запускал вторую - и она тоже
+# висела в потоке gunicorn; при --threads 2 оба потока были заняты, и
+# /external-check перестал отвечать. Теперь обработчик только ждёт
+# результата не дольше EXTERNAL_RECOVERY_WAIT_SECONDS.
+EXTERNAL_RECOVERY_LOCK_STALE_SECONDS = 60
+EXTERNAL_RECOVERY_WAIT_SECONDS = 6
+_external_recovery_sender = {"thread": None, "since": None, "done": None}
 
 
 # ============================================================
@@ -1386,49 +1379,20 @@ def _external_recovery_recently_sent():
     ).total_seconds() < EXTERNAL_RECOVERY_DEDUP_WINDOW_SECONDS
 
 
-def _external_recovery_background_retry():
+def _external_recovery_send_loop(done):
     """
-    Догоняющие попытки отправки recovery-сообщения ПОСЛЕ того,
-    как самая первая быстрая попытка внутри /external-recovered
-    не удалась.
-
-    Зачем это нужно: после автоматического рестарта Render HTTP
-    endpoint может начать отвечать раньше, чем полностью
-    восстановится сетевое окружение процесса (например, исходящие
-    запросы к Telegram API временно нестабильны в первые секунды
-    после рестарта). Раньше единственная быстрая попытка отправки
-    recovery была одноразовой без какого-либо запасного варианта:
-    при её неудаче сообщение UP терялось насовсем, пока не
-    случался и не разрешался ещё один отдельный DOWN/UP-инцидент.
-
-    Работает полностью в фоне, отдельным демон-потоком, и НИКАК
-    не влияет на HTTP-ответ, который Cloudflare Watchdog уже
-    получил (502) — таймаут Cloudflare этим потоком не
-    затрагивается.
-
-    Каждая попытка — это та же самая короткая изолированная
-    функция send_telegram_message_recovery_fast() (один запрос,
-    короткий timeout). telegram_request() здесь по-прежнему не
-    используется и не изменяется.
-
-    Лок external_recovery_lock захватывается вызывающим кодом
-    (в external_recovered(), только когда этот поток УСПЕШНО
-    запущен — см. флаг handed_off там) и освобождается здесь же,
-    в finally, после первого успеха либо после исчерпания всех
-    попыток — это гарантирует, что владение локом однозначно
-    находится либо у обработчика запроса, либо у этого потока,
-    но никогда не "теряется" между ними.
+    Фоновый поток: одна быстрая попытка отправки recovery-сообщения и
+    до EXTERNAL_RECOVERY_RETRY_ATTEMPTS догоняющих попыток (как раньше).
+    done выставляется после успеха или исчерпания попыток. Зависание
+    здесь не занимает потоки gunicorn.
     """
 
     try:
-        for attempt in range(1, EXTERNAL_RECOVERY_RETRY_ATTEMPTS + 1):
-            time.sleep(EXTERNAL_RECOVERY_RETRY_DELAY_SECONDS)
+        for attempt in range(EXTERNAL_RECOVERY_RETRY_ATTEMPTS + 1):
+            if attempt:
+                time.sleep(EXTERNAL_RECOVERY_RETRY_DELAY_SECONDS)
 
             if _external_recovery_recently_sent():
-                # Успех уже случился — например, эта же цепочка
-                # успела отправить сообщение на предыдущей
-                # итерации до записи состояния, либо (в теории)
-                # параллельный путь уже всё отправил.
                 return
 
             message_id = send_telegram_message_recovery_fast(
@@ -1439,9 +1403,8 @@ def _external_recovery_background_retry():
                 _mark_external_recovery_sent()
 
                 print(
-                    "RECOVERY TELEGRAM SENT "
-                    f"(фоновая попытка №{attempt}, "
-                    f"message_id={message_id})",
+                    "ОТПРАВЛЕНО СООБЩЕНИЕ О ВОССТАНОВЛЕНИИ "
+                    f"(/external-recovered, попытка №{attempt + 1}).",
                     flush=True,
                 )
 
@@ -1449,93 +1412,82 @@ def _external_recovery_background_retry():
 
             print(
                 "RECOVERY TELEGRAM FAILED "
-                f"(фоновая попытка №{attempt} из "
-                f"{EXTERNAL_RECOVERY_RETRY_ATTEMPTS})",
+                f"(попытка №{attempt + 1} из "
+                f"{EXTERNAL_RECOVERY_RETRY_ATTEMPTS + 1})",
                 flush=True,
             )
 
         print(
-            "RECOVERY TELEGRAM FAILED: все фоновые повторные "
-            "попытки отправки recovery-сообщения исчерпаны.",
+            "RECOVERY TELEGRAM FAILED: все попытки отправки "
+            "recovery-сообщения исчерпаны.",
             flush=True,
         )
 
     finally:
-        external_recovery_lock.release()
+        done.set()
+
+
+def _external_recovery_log_stuck(thread, held):
+    """Стек зависшего отправителя - чтобы по логу было видно место."""
+    import traceback
+
+    frame = sys._current_frames().get(thread.ident)
+    stack = "".join(traceback.format_stack(frame)) if frame else "стек недоступен"
+
+    print(
+        "/external-recovered: отправка recovery висит "
+        f"{int(held)} с - считается зависшей, запускаю новую. "
+        "Где висит:\n" + stack,
+        flush=True,
+    )
+
+
+def _external_recovery_start_or_join():
+    """Возвращает Event текущей отправки, при необходимости запускает новую."""
+    with external_recovery_lock:
+        sender = _external_recovery_sender
+        thread = sender["thread"]
+        now = time.monotonic()
+
+        if thread is not None and thread.is_alive():
+            held = now - sender["since"]
+
+            if held < EXTERNAL_RECOVERY_LOCK_STALE_SECONDS:
+                return sender["done"]
+
+            _external_recovery_log_stuck(thread, held)
+
+        done = threading.Event()
+        thread = threading.Thread(
+            target=_external_recovery_send_loop,
+            args=(done,),
+            name="external-recovery-send",
+            daemon=True,
+        )
+
+        print(
+            "/external-recovered: отправляю сообщение о восстановлении "
+            "(фоновый поток).",
+            flush=True,
+        )
+
+        thread.start()
+        sender.update(thread=thread, since=now, done=done)
+        return done
 
 
 @app.route("/external-recovered", methods=["GET", "POST"])
 def external_recovered():
     """
-    Связка Cloudflare Watchdog и бота.
+    Cloudflare Watchdog сообщает о восстановлении внешней проверки;
+    сообщение о восстановлении отправляет бот (один раз на инцидент,
+    защита от дублей EXTERNAL_RECOVERY_DEDUP_WINDOW_SECONDS).
 
-    Вызывается Cloudflare Watchdog в момент, когда он обнаружил
-    восстановление внешней проверки — как при переходе
-    SUSPECTED -> NORMAL, так и при переходе DEAD -> NORMAL. Сам
-    факт вызова этого endpoint означает, что Cloudflare Watchdog
-    уже сбросил своё состояние обратно в NORMAL — Watchdog при
-    этом сам НИЧЕГО не пишет в Telegram про восстановление,
-    сообщение отправляет именно bot.py.
-
-    ИСПРАВЛЕНИЕ (быстрая отправка, сохранено без изменений):
-    раньше отправка recovery-сообщения шла через
-    send_telegram_message() -> telegram_request(), у которой в
-    худшем случае (несколько попыток по 35 секунд с паузами)
-    вызов мог занимать более 100 секунд. Cloudflare Watchdog
-    вызывает этот endpoint с коротким fetch timeout, поэтому
-    запрос обрывался раньше, чем telegram_request() успевал
-    закончить попытки, и recovery-сообщение не доходило до
-    группы, хотя сам POST на /external-recovered в логах Render
-    был виден (200 OK). Для этого конкретного endpoint по-прежнему
-    используется отдельная быстрая функция
-    send_telegram_message_recovery_fast() — один короткий запрос,
-    без длинных повторных попыток. send_telegram_message() и
-    telegram_request() не изменены и продолжают использоваться
-    везде, кроме этого места.
-
-    ДОПОЛНЕНИЕ (автоматический рестарт Render): единственной
-    быстрой попытки достаточно в подавляющем большинстве случаев,
-    но сразу после автоматического рестарта Render сетевой доступ
-    к Telegram API может на секунды остаться нестабильным уже
-    ПОСЛЕ того, как HTTP endpoint начал отвечать. Чтобы не терять
-    recovery-сообщение в этом случае:
-      - если первая быстрая попытка не удалась, запускается
-        несколько догоняющих попыток в фоне (см.
-        _external_recovery_background_retry()), не задерживая
-        ответ Cloudflare Watchdog;
-      - защита от дублей (EXTERNAL_RECOVERY_DEDUP_WINDOW_SECONDS +
-        external_recovery_lock) гарантирует, что даже при
-        повторных вызовах этого endpoint (например, если
-        Cloudflare Watchdog сам повторяет запрос после 502) или
-        при параллельно работающих догоняющих попытках наружу
-        уйдёт не более одного сообщения UP на один инцидент.
-
-    ИСПРАВЛЕНИЕ (утечка лока / вечные 503 "already in progress"):
-    раньше секция между acquire() лока и либо его release(), либо
-    стартом фонового потока-владельца НЕ была защищена
-    try/finally. Если между этими точками возникало любое
-    непредвиденное исключение (например, ошибка при старте
-    threading.Thread из-за нехватки системных ресурсов сразу
-    после рестарта Render), лок оставался захваченным навсегда —
-    освобождать его после этого было уже некому, и все
-    последующие вызовы /external-recovered бесконечно получали
-    503 "recovery send already in progress". Теперь вся секция
-    обёрнута в try/except/finally с явным флагом handed_off:
-    если фоновый поток успешно запущен, ответственность за
-    release() переходит к нему (как и раньше); в любом другом
-    случае (ошибка старта потока, любое другое исключение) —
-    лок release()-ится прямо здесь, в finally этого обработчика.
-    Владелец лока в любой момент времени определён однозначно.
-
-    Результат отправки по-прежнему проверяется явно: 200
-    возвращается только если сообщение реально ушло (получен
-    message_id) или уже было отправлено недавно по этому же
-    инциденту; 502 — если быстрая попытка не удалась (при этом
-    запускаются фоновые повторы); 500 — если внутри обработчика
-    произошла непредвиденная ошибка (лок при этом всё равно
-    гарантированно освобождается).
-
-    Защищён тем же токеном, что и /external-check.
+    Отправка идёт в фоновом потоке (_external_recovery_send_loop), обработчик
+    ждёт её не дольше EXTERNAL_RECOVERY_WAIT_SECONDS: 200 - сообщение ушло
+    (сейчас или недавно), 502 - ещё не ушло (Cloudflare повторит вызов,
+    повтор присоединится к идущей отправке, а не запустит вторую), 500 -
+    непредвиденная ошибка. Защищён тем же токеном, что и /external-check.
     """
 
     if not EXTERNAL_CHECK_TOKEN:
@@ -1571,98 +1523,11 @@ def external_recovered():
             "reason": "recovery already sent recently",
         }), 200
 
-    acquired = external_recovery_lock.acquire(timeout=1.5)
-
-    if not acquired:
-        # Отправка recovery уже выполняется прямо сейчас — либо
-        # синхронно по параллельному вызову, либо фоновыми
-        # повторными попытками. Новую попытку не запускаем, чтобы
-        # не отправить дублирующее сообщение.
-        print(
-            "/external-recovered: отправка recovery уже "
-            "выполняется параллельно — новая попытка не "
-            "запускается.",
-            flush=True,
-        )
-
-        return jsonify({
-            "ok": False,
-            "reason": "recovery send already in progress",
-        }), 503
-
-    # С этого момента лок захвачен именно этим запросом.
-    # handed_off отслеживает, кто отвечает за release():
-    #   False -> сам этот обработчик, в блоке finally ниже;
-    #   True  -> фоновый поток _external_recovery_background_retry(),
-    #            который уже успешно запущен.
-    # Ровно один из этих путей release()-ит лок ровно один раз.
-    handed_off = False
-
     try:
-        message_id = send_telegram_message_recovery_fast(
-            MESSAGES["external_check_recovered_body"],
-        )
-
-        if message_id:
-            _mark_external_recovery_sent()
-
-            print(
-                "ОТПРАВЛЕНО СООБЩЕНИЕ О ВОССТАНОВЛЕНИИ "
-                "(/external-recovered).",
-                flush=True,
-            )
-
-            return jsonify({"ok": True}), 200
-
-        print(
-            "ОШИБКА /external-recovered: не удалось отправить "
-            "сообщение о восстановлении в Telegram с первой быстрой "
-            "попытки. Запускаю фоновые повторные попытки.",
-            flush=True,
-        )
-
-        try:
-            threading.Thread(
-                target=_external_recovery_background_retry,
-                name="external-recovery-retry",
-                daemon=True,
-            ).start()
-
-            # Поток успешно стартовал — теперь именно он владеет
-            # локом и обязан освободить его в своём finally.
-            handed_off = True
-
-        except Exception as thread_error:
-            # Не удалось даже запустить фоновый поток. handed_off
-            # остаётся False, поэтому лок release()-ится ниже, в
-            # finally этого обработчика — иначе он остался бы
-            # заблокированным навсегда (это и была причина
-            # исходного бага).
-            print(
-                "ОШИБКА /external-recovered: не удалось запустить "
-                "фоновый поток повторных попыток: "
-                f"{type(thread_error).__name__}: {thread_error}",
-                flush=True,
-            )
-
-        return jsonify({
-            "ok": False,
-            "reason": (
-                "Telegram sendMessage failed, retrying in background"
-                if handed_off
-                else (
-                    "Telegram sendMessage failed, background retry "
-                    "could not start"
-                )
-            ),
-        }), 502
+        done = _external_recovery_start_or_join()
+        done.wait(EXTERNAL_RECOVERY_WAIT_SECONDS)
 
     except Exception as e:
-        # Любое другое непредвиденное исключение внутри критической
-        # секции. Раньше именно такой случай приводил к тому, что
-        # лок оставался захваченным навсегда и /external-recovered
-        # бесконечно отвечал 503 "already in progress". Теперь он
-        # гарантированно освобождается в finally ниже.
         print(
             "ОШИБКА /external-recovered: непредвиденное исключение "
             f"внутри обработчика: {type(e).__name__}: {e}",
@@ -1676,9 +1541,13 @@ def external_recovered():
             ),
         }), 500
 
-    finally:
-        if not handed_off:
-            external_recovery_lock.release()
+    if _external_recovery_recently_sent():
+        return jsonify({"ok": True}), 200
+
+    return jsonify({
+        "ok": False,
+        "reason": "recovery not sent yet, sending in background",
+    }), 502
 
 
 # ============================================================
@@ -2545,9 +2414,9 @@ def _watchdog_recovery_text(items):
 # Уведомления
 # --------------------------------------------------------------
 
-def watchdog_send_once(text):
+def watchdog_send_once(text, chat_id=None):
     """
-    Одна ограниченная попытка отправки в рабочий чат. Без повторов и
+    Одна ограниченная попытка отправки в рабочий чат (или в chat_id). Без повторов и
     без telegram_request(), состояние telegram_api_ok не трогает
     (его ведут штатные проверки). Возвращает message_id или None.
     Токен в лог не попадает. Ошибка отправки - отдельная строка
@@ -2562,7 +2431,7 @@ def watchdog_send_once(text):
         response = session.post(
             url,
             data={
-                "chat_id": CHAT_ID,
+                "chat_id": chat_id if chat_id is not None else CHAT_ID,
                 "text": text,
                 "disable_notification": "true",
             },
@@ -2653,6 +2522,15 @@ def _watchdog_close_silently(failure_type):
         )
 
 
+def _watchdog_chat_for(group_types):
+    """Сбой/восстановление Telegram API - в картотеку (ночные короткие
+    сбои Bot API приходят парой уже после восстановления и в рабочем
+    чате бесполезны). Без картотеки - как раньше, в рабочий чат."""
+    if list(group_types) == ["telegram"] and ARCHIVE_CHAT_ID is not None:
+        return ARCHIVE_CHAT_ID
+    return None
+
+
 def watchdog_notify_failures(failure_types):
     """
     Отправляет уведомления о сбоях для тех компонентов из
@@ -2706,7 +2584,7 @@ def watchdog_notify_failures(failure_types):
     for group in groups:
         text = sanitize_secrets(_watchdog_failure_text(group, last_check))
 
-        message_id = watchdog_send_once(text)
+        message_id = watchdog_send_once(text, _watchdog_chat_for(group))
 
         if not message_id:
             for failure_type in group:
@@ -2799,7 +2677,9 @@ def watchdog_notify_recoveries(failure_types):
     for group in groups:
         text = sanitize_secrets(_watchdog_recovery_text(group))
 
-        message_id = watchdog_send_once(text)
+        message_id = watchdog_send_once(
+            text, _watchdog_chat_for(t for t, _ in group)
+        )
 
         if not message_id:
             for failure_type, _ in group:
