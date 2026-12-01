@@ -643,6 +643,45 @@ state_lock = threading.Lock()
 # external_recovered().
 external_recovery_lock = threading.Lock()
 
+# 01.12.2026: владелец лока со сроком давности. Если отправка внутри
+# обработчика зависла (сетевой вызов, не ограниченный таймаутом, - лог
+# Render 01.12: после рестарта все вызовы получали 503 "already in
+# progress" более 100 с), лок считается устаревшим через
+# EXTERNAL_RECOVERY_LOCK_STALE_SECONDS и перехватывается новым вызовом.
+# Поздний release() зависшего владельца ничего не освобождает.
+EXTERNAL_RECOVERY_LOCK_STALE_SECONDS = 60
+_external_recovery_owner = {"token": None, "since": None}
+
+
+def external_recovery_acquire():
+    """Возвращает токен владельца или None, если отправка уже идёт
+    и ещё не устарела."""
+    with external_recovery_lock:
+        now = time.monotonic()
+        since = _external_recovery_owner["since"]
+
+        if _external_recovery_owner["token"] is not None:
+            held = now - since
+            if held < EXTERNAL_RECOVERY_LOCK_STALE_SECONDS:
+                return None
+            print(
+                "/external-recovered: предыдущая отправка recovery "
+                f"висит {int(held)} с - считается зависшей, "
+                "отправка перехвачена новым вызовом.",
+                flush=True,
+            )
+
+        token = object()
+        _external_recovery_owner.update(token=token, since=now)
+        return token
+
+
+def external_recovery_release(token):
+    """Освобождает отправку, только если token всё ещё владелец."""
+    with external_recovery_lock:
+        if _external_recovery_owner["token"] is token:
+            _external_recovery_owner.update(token=None, since=None)
+
 
 # ============================================================
 # HTTP SESSION
@@ -1386,7 +1425,7 @@ def _external_recovery_recently_sent():
     ).total_seconds() < EXTERNAL_RECOVERY_DEDUP_WINDOW_SECONDS
 
 
-def _external_recovery_background_retry():
+def _external_recovery_background_retry(token):
     """
     Догоняющие попытки отправки recovery-сообщения ПОСЛЕ того,
     как самая первая быстрая попытка внутри /external-recovered
@@ -1461,7 +1500,7 @@ def _external_recovery_background_retry():
         )
 
     finally:
-        external_recovery_lock.release()
+        external_recovery_release(token)
 
 
 @app.route("/external-recovered", methods=["GET", "POST"])
@@ -1571,9 +1610,9 @@ def external_recovered():
             "reason": "recovery already sent recently",
         }), 200
 
-    acquired = external_recovery_lock.acquire(timeout=1.5)
+    token = external_recovery_acquire()
 
-    if not acquired:
+    if token is None:
         # Отправка recovery уже выполняется прямо сейчас — либо
         # синхронно по параллельному вызову, либо фоновыми
         # повторными попытками. Новую попытку не запускаем, чтобы
@@ -1599,6 +1638,11 @@ def external_recovered():
     handed_off = False
 
     try:
+        print(
+            "/external-recovered: отправляю сообщение о восстановлении.",
+            flush=True,
+        )
+
         message_id = send_telegram_message_recovery_fast(
             MESSAGES["external_check_recovered_body"],
         )
@@ -1624,6 +1668,7 @@ def external_recovered():
         try:
             threading.Thread(
                 target=_external_recovery_background_retry,
+                args=(token,),
                 name="external-recovery-retry",
                 daemon=True,
             ).start()
@@ -1678,7 +1723,7 @@ def external_recovered():
 
     finally:
         if not handed_off:
-            external_recovery_lock.release()
+            external_recovery_release(token)
 
 
 # ============================================================
@@ -6100,4 +6145,3 @@ if __name__ == "__main__":
             )
         ),
     )
-
