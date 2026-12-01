@@ -2545,9 +2545,9 @@ def _watchdog_recovery_text(items):
 # Уведомления
 # --------------------------------------------------------------
 
-def watchdog_send_once(text):
+def watchdog_send_once(text, chat_id=None):
     """
-    Одна ограниченная попытка отправки в рабочий чат. Без повторов и
+    Одна ограниченная попытка отправки в рабочий чат (или в chat_id). Без повторов и
     без telegram_request(), состояние telegram_api_ok не трогает
     (его ведут штатные проверки). Возвращает message_id или None.
     Токен в лог не попадает. Ошибка отправки - отдельная строка
@@ -2562,7 +2562,7 @@ def watchdog_send_once(text):
         response = session.post(
             url,
             data={
-                "chat_id": CHAT_ID,
+                "chat_id": chat_id if chat_id is not None else CHAT_ID,
                 "text": text,
                 "disable_notification": "true",
             },
@@ -2653,6 +2653,15 @@ def _watchdog_close_silently(failure_type):
         )
 
 
+def _watchdog_chat_for(group_types):
+    """Сбой/восстановление Telegram API - в картотеку (ночные короткие
+    сбои Bot API приходят парой уже после восстановления и в рабочем
+    чате бесполезны). Без картотеки - как раньше, в рабочий чат."""
+    if list(group_types) == ["telegram"] and ARCHIVE_CHAT_ID is not None:
+        return ARCHIVE_CHAT_ID
+    return None
+
+
 def watchdog_notify_failures(failure_types):
     """
     Отправляет уведомления о сбоях для тех компонентов из
@@ -2706,7 +2715,7 @@ def watchdog_notify_failures(failure_types):
     for group in groups:
         text = sanitize_secrets(_watchdog_failure_text(group, last_check))
 
-        message_id = watchdog_send_once(text)
+        message_id = watchdog_send_once(text, _watchdog_chat_for(group))
 
         if not message_id:
             for failure_type in group:
@@ -2799,7 +2808,9 @@ def watchdog_notify_recoveries(failure_types):
     for group in groups:
         text = sanitize_secrets(_watchdog_recovery_text(group))
 
-        message_id = watchdog_send_once(text)
+        message_id = watchdog_send_once(
+            text, _watchdog_chat_for(t for t, _ in group)
+        )
 
         if not message_id:
             for failure_type, _ in group:
