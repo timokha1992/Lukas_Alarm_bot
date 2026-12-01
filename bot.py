@@ -643,45 +643,6 @@ state_lock = threading.Lock()
 # external_recovered().
 external_recovery_lock = threading.Lock()
 
-# 01.12.2026: владелец лока со сроком давности. Если отправка внутри
-# обработчика зависла (сетевой вызов, не ограниченный таймаутом, - лог
-# Render 01.12: после рестарта все вызовы получали 503 "already in
-# progress" более 100 с), лок считается устаревшим через
-# EXTERNAL_RECOVERY_LOCK_STALE_SECONDS и перехватывается новым вызовом.
-# Поздний release() зависшего владельца ничего не освобождает.
-EXTERNAL_RECOVERY_LOCK_STALE_SECONDS = 60
-_external_recovery_owner = {"token": None, "since": None}
-
-
-def external_recovery_acquire():
-    """Возвращает токен владельца или None, если отправка уже идёт
-    и ещё не устарела."""
-    with external_recovery_lock:
-        now = time.monotonic()
-        since = _external_recovery_owner["since"]
-
-        if _external_recovery_owner["token"] is not None:
-            held = now - since
-            if held < EXTERNAL_RECOVERY_LOCK_STALE_SECONDS:
-                return None
-            print(
-                "/external-recovered: предыдущая отправка recovery "
-                f"висит {int(held)} с - считается зависшей, "
-                "отправка перехвачена новым вызовом.",
-                flush=True,
-            )
-
-        token = object()
-        _external_recovery_owner.update(token=token, since=now)
-        return token
-
-
-def external_recovery_release(token):
-    """Освобождает отправку, только если token всё ещё владелец."""
-    with external_recovery_lock:
-        if _external_recovery_owner["token"] is token:
-            _external_recovery_owner.update(token=None, since=None)
-
 
 # ============================================================
 # HTTP SESSION
@@ -1425,7 +1386,7 @@ def _external_recovery_recently_sent():
     ).total_seconds() < EXTERNAL_RECOVERY_DEDUP_WINDOW_SECONDS
 
 
-def _external_recovery_background_retry(token):
+def _external_recovery_background_retry():
     """
     Догоняющие попытки отправки recovery-сообщения ПОСЛЕ того,
     как самая первая быстрая попытка внутри /external-recovered
@@ -1500,7 +1461,7 @@ def _external_recovery_background_retry(token):
         )
 
     finally:
-        external_recovery_release(token)
+        external_recovery_lock.release()
 
 
 @app.route("/external-recovered", methods=["GET", "POST"])
@@ -1610,9 +1571,9 @@ def external_recovered():
             "reason": "recovery already sent recently",
         }), 200
 
-    token = external_recovery_acquire()
+    acquired = external_recovery_lock.acquire(timeout=1.5)
 
-    if token is None:
+    if not acquired:
         # Отправка recovery уже выполняется прямо сейчас — либо
         # синхронно по параллельному вызову, либо фоновыми
         # повторными попытками. Новую попытку не запускаем, чтобы
@@ -1638,11 +1599,6 @@ def external_recovered():
     handed_off = False
 
     try:
-        print(
-            "/external-recovered: отправляю сообщение о восстановлении.",
-            flush=True,
-        )
-
         message_id = send_telegram_message_recovery_fast(
             MESSAGES["external_check_recovered_body"],
         )
@@ -1668,7 +1624,6 @@ def external_recovered():
         try:
             threading.Thread(
                 target=_external_recovery_background_retry,
-                args=(token,),
                 name="external-recovery-retry",
                 daemon=True,
             ).start()
@@ -1723,7 +1678,7 @@ def external_recovered():
 
     finally:
         if not handed_off:
-            external_recovery_release(token)
+            external_recovery_lock.release()
 
 
 # ============================================================
@@ -2590,9 +2545,9 @@ def _watchdog_recovery_text(items):
 # Уведомления
 # --------------------------------------------------------------
 
-def watchdog_send_once(text, chat_id=None):
+def watchdog_send_once(text):
     """
-    Одна ограниченная попытка отправки в рабочий чат (или в chat_id). Без повторов и
+    Одна ограниченная попытка отправки в рабочий чат. Без повторов и
     без telegram_request(), состояние telegram_api_ok не трогает
     (его ведут штатные проверки). Возвращает message_id или None.
     Токен в лог не попадает. Ошибка отправки - отдельная строка
@@ -2607,7 +2562,7 @@ def watchdog_send_once(text, chat_id=None):
         response = session.post(
             url,
             data={
-                "chat_id": chat_id if chat_id is not None else CHAT_ID,
+                "chat_id": CHAT_ID,
                 "text": text,
                 "disable_notification": "true",
             },
@@ -2698,15 +2653,6 @@ def _watchdog_close_silently(failure_type):
         )
 
 
-def _watchdog_chat_for(group_types):
-    """Сбой/восстановление Telegram API - в картотеку (ночные короткие
-    сбои Bot API приходят парой уже после восстановления и в рабочем
-    чате бесполезны). Без картотеки - как раньше, в рабочий чат."""
-    if list(group_types) == ["telegram"] and ARCHIVE_CHAT_ID is not None:
-        return ARCHIVE_CHAT_ID
-    return None
-
-
 def watchdog_notify_failures(failure_types):
     """
     Отправляет уведомления о сбоях для тех компонентов из
@@ -2760,7 +2706,7 @@ def watchdog_notify_failures(failure_types):
     for group in groups:
         text = sanitize_secrets(_watchdog_failure_text(group, last_check))
 
-        message_id = watchdog_send_once(text, _watchdog_chat_for(group))
+        message_id = watchdog_send_once(text)
 
         if not message_id:
             for failure_type in group:
@@ -2853,9 +2799,7 @@ def watchdog_notify_recoveries(failure_types):
     for group in groups:
         text = sanitize_secrets(_watchdog_recovery_text(group))
 
-        message_id = watchdog_send_once(
-            text, _watchdog_chat_for(t for t, _ in group)
-        )
+        message_id = watchdog_send_once(text)
 
         if not message_id:
             for failure_type, _ in group:
